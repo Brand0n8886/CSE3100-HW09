@@ -1,0 +1,29 @@
+1505 × 1505, 5445 entries - Small
+https://math.nist.gov/pub/MatrixMarket2/Harwell-Boeing/chemwest/west1505.mtx.gz
+
+1083 x 1083, 9760 entries - Small
+https://math.nist.gov/pub/MatrixMarket2/Harwell-Boeing/bcsstruc1/bcsstk09.mtx.gz
+
+4000 x 4000, 8784 entries - Small
+https://math.nist.gov/pub/MatrixMarket2/NEP/mvmtls/tols4000.mtx.gz
+
+10000 × 10000, 49699 entries - Medium
+https://math.nist.gov/pub/MatrixMarket2/NEP/crystal/cry10000.mtx.gz
+
+8192 × 8192, 41746 entries - Medium
+https://math.nist.gov/pub/MatrixMarket2/NEP/dwave/dw8192.mtx.gz
+
+5151 × 5151, 20199 entries - Medium
+https://math.nist.gov/pub/MatrixMarket2/NEP/mvmrwk/rw5151.mtx.gz
+
+5940 × 5940, 83842 entries - Medium
+https://math.nist.gov/pub/MatrixMarket2/SPARSKIT/tokamak/utm5940.mtx.gz
+
+23560 × 23560, 484256 entries - Large
+https://math.nist.gov/pub/MatrixMarket2/NEP/airfoil/af23560.mtx.gz
+
+27770 × 27770, 352285 entries - Large
+https://graphchallenge.s3.amazonaws.com/snap/cit-HepTh/cit-HepTh_adj.mmio
+
+34546 × 34546, 420877 entries - Large
+https://graphchallenge.s3.amazonaws.com/snap/cit-HepPh/cit-HepPh_adj.mmio
