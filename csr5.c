@@ -1,5 +1,6 @@
-# COO -> CSR -> CSR5 conversion and tile-descriptor 
-
+/* =====================================================================
+ * csr5.c — COO -> CSR -> CSR5 conversion and tile-descriptor construction
+ * ===================================================================== */
 #if 1 /* --- begin csr5.c --- */
 
 #include <limits.h>
@@ -10,7 +11,9 @@
 #include "matrix.h"
 #include "csr5.h"
 
-#Step 1: COO -> CSR
+/* ------------------------------------------------------------------ */
+/* STEP 1: COO -> CSR.                                                */
+/*                                                                    */
 /* HW 7's COO stores triplets in arbitrary order. To get CSR we must  */
 /* (a) validate every index, (b) order entries by row (canonical CSR  */
 /* requirement), and (c) order by column WITHIN a row so equal keys    */
@@ -121,3 +124,181 @@ void spmv_csr_reference(const CSRMatrix *A, const double *x, double *y)
         y[r] = sum;
     }
 }
+
+/* ------------------------------------------------------------------ */
+/* CSR5 tiling helpers                                                */
+/* ------------------------------------------------------------------ */
+
+/* WHICH ROW OWNS CSR ENTRY idx? Entry numbering is global across the
+ * flat arrays, and row_ptr is sorted, so this is a binary search for
+ * the smallest r with row_ptr[r+1] > idx.
+ *
+ * Example: row_ptr=[0,2,4,7], entry idx=4 -> rows hold entries
+ * 0-1 (r0), 2-3 (r1), 4-6 (r2), so idx=4 belongs to r2.
+ * Called once per tile boundary and once per tile entry at build time
+ * — never in the SpMV hot loop, where bit_flags replaces it.        */
+static unsigned int row_of_entry(const unsigned int *row_ptr,
+                                 unsigned int nrows, unsigned int idx)
+{
+    unsigned int lo = 0, hi = nrows - 1;
+    while (lo < hi) {
+        unsigned int mid = lo + (hi - lo) / 2;
+        if (row_ptr[mid + 1] > idx) hi = mid; else lo = mid + 1;
+    }
+    return lo;
+}
+
+/* Set bit i of the tile's bit_flags (word i/32, bit i%32).           */
+static void tile_set_flag(CSR5Tile *t, unsigned int i)
+{
+    t->bit_flags[i >> 5] |= 1u << (i & 31);
+}
+
+/* Build one tile over csr entries [start, end). Precondition: start <
+ * end, and the range covers whole rows except possibly at its edges
+ * (guaranteed by how coo_to_csr5 picks cuts).                        */
+static int build_tile(const CSRMatrix *csr, CSR5Tile *t,
+                      unsigned int start, unsigned int end)
+{
+    memset(t, 0, sizeof *t);
+    t->entry_offset = start;
+    t->nnz = end - start;
+
+    t->n_words = (t->nnz + 31) / 32;               /* ceil(nnz / 32)   */
+    t->bit_flags = calloc(t->n_words, sizeof *t->bit_flags);
+    unsigned int *rows_tmp = malloc((size_t)t->nnz * sizeof *rows_tmp);
+    if (t->bit_flags == NULL || rows_tmp == NULL) {
+        free(t->bit_flags); free(rows_tmp);
+        t->bit_flags = NULL;
+        return -1;
+    }
+
+    /* Walk the tile's entries in CSR order. Entry 0 always opens a
+     * segment. After that, entry i opens a new segment exactly when it
+     * crosses a row_ptr boundary — i.e. when its GLOBAL index
+     * (start + i) equals row_ptr[cur + 1], the first entry of row
+     * cur+1. This single walk simultaneously builds bit_flags (WHERE
+     * segments start) and seg_row (WHICH row each segment is).        */
+    unsigned int cur = row_of_entry(csr->row_ptr, csr->nrows, start);
+    unsigned int n_segs = 1;
+    rows_tmp[0] = cur;
+    tile_set_flag(t, 0);
+
+    for (unsigned int i = 1; i < t->nnz; ++i) {
+        if (start + i == csr->row_ptr[cur + 1]) {
+            ++cur;                     /* crossed into the next row     */
+            rows_tmp[n_segs++] = cur;
+            tile_set_flag(t, i);       /* mark the segment boundary bit */
+        }
+    }
+
+    /* Materialise seg_row/seg_sum at their final sizes. calloc zeroes
+     * seg_sum so Phase 1 can just '+=' into it.                        */
+    t->n_segs  = n_segs;
+    t->seg_row = malloc((size_t)n_segs * sizeof *t->seg_row);
+    t->seg_sum = calloc(n_segs, sizeof *t->seg_sum);
+    if (t->seg_row == NULL || t->seg_sum == NULL) {
+        free(rows_tmp); free(t->bit_flags); free(t->seg_row); free(t->seg_sum);
+        t->bit_flags = t->seg_row = NULL; t->seg_sum = NULL;
+        return -1;
+    }
+    memcpy(t->seg_row, rows_tmp, (size_t)n_segs * sizeof *t->seg_row);
+    free(rows_tmp);
+
+    t->row_start = t->seg_row[0];
+    t->row_end   = t->seg_row[n_segs - 1] + 1;
+    return 0;
+}
+
+/* STEP 2: COO -> CSR5. Convert to CSR, then slice the flat entry
+ * space [0, nnz) into tiles.                                         */
+int coo_to_csr5(const TSparseMatrix *A, CSR5Matrix *out, unsigned int sigma)
+{
+    if (A == NULL || out == NULL) return -1;
+
+    memset(out, 0, sizeof *out);
+    out->sigma = (sigma == 0) ? CSR5_DEFAULT_SIGMA : sigma;
+
+    if (coo_to_csr(A, &out->csr) != 0) return -1;
+
+    if (out->csr.nnz == 0) { out->ntiles = 0; return 0; }
+
+    /* Grow-on-demand tile array, same doubling pattern as HW 7's
+     * add_result — amortised O(1) pushes, checked for overflow.       */
+    unsigned int cap = 16;
+    out->tiles = malloc(cap * sizeof *out->tiles);
+    if (out->tiles == NULL) goto fail;
+
+    const unsigned int *row_ptr = out->csr.row_ptr;
+    const unsigned int nnz = out->csr.nnz;
+    unsigned int start = 0;
+
+    while (start < nnz) {
+        /* Ideal cut: exactly sigma entries later (clamped to nnz).    */
+        unsigned int ideal_end = start + out->sigma;
+        if (ideal_end < start || ideal_end > nnz) ideal_end = nnz;
+
+        unsigned int end;
+        if (ideal_end == nnz) {
+            end = nnz;                       /* last tile takes the rest */
+        } else {
+            /* Look at the row the ideal cut lands IN.                */
+            unsigned int r = row_of_entry(row_ptr, A->nrows, ideal_end);
+            unsigned int row_len = row_ptr[r + 1] - row_ptr[r];
+
+            if (row_len > out->sigma) {
+                /* OVERSIZED ROW (longer than sigma, e.g. a celebrity
+                 * row in a social graph). Snapping out of it would
+                 * create a tile bigger than sigma, so we cut INSIDE
+                 * the row — but only if this tile STARTS in the row;
+                 * otherwise we cut at the row's first entry so we
+                 * don't leave a sliver behind. This is CSR5's "orphan
+                 * head / orphan tail" tile case.                   */
+                end = (start == row_ptr[r]) ? ideal_end : row_ptr[r];
+            } else {
+                /* NORMAL CASE: the whole row ending at the cut fits in
+                 * one tile, so extend the cut to that row's last
+                 * entry. Ordinary rows therefore never straddle two
+                 * tiles and their y[r] gets exactly one contribution
+                 * — no multi-tile summation needed for them.        */
+                end = row_ptr[r + 1];
+            }
+        }
+
+        if (out->ntiles == cap) {
+            if (cap > UINT_MAX / 2) goto fail;
+            cap *= 2;
+            CSR5Tile *grown = realloc(out->tiles, cap * sizeof *out->tiles);
+            if (grown == NULL) goto fail;
+            out->tiles = grown;
+        }
+
+        if (build_tile(&out->csr, &out->tiles[out->ntiles], start, end) != 0)
+            goto fail;
+        ++out->ntiles;
+        start = end;                     /* next tile continues here   */
+    }
+
+    return 0;
+
+fail:
+    /* Roll back EVERYTHING built so far — partial state must never
+     * leak to the caller (same discipline as HW 7's goto failure).    */
+    free_csr5(out);
+    memset(out, 0, sizeof *out);
+    return -1;
+}
+
+void free_csr5(CSR5Matrix *m)
+{
+    if (m == NULL) return;
+    for (unsigned int t = 0; t < m->ntiles; ++t) {
+        free(m->tiles[t].bit_flags);
+        free(m->tiles[t].seg_row);
+        free(m->tiles[t].seg_sum);
+    }
+    free(m->tiles);
+    free_csr(&m->csr);
+    memset(m, 0, sizeof *m);
+}
+#endif /* --- end csr5.c --- */
